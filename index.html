@@ -5021,6 +5021,9 @@ document.addEventListener("DOMContentLoaded", function () {
     let activeResting = JSON.parse(localStorage.getItem('tennis_active_resting')) || [];
     // 休みの連続回数（streak）と、その回を組む前の値（base：組み直し用）
     let restInfo = JSON.parse(localStorage.getItem('tennis_rest_streak')) || { streak: {}, base: {} };
+    // 誰と誰が一緒に休んだかの回数（pairs）と、その回を組む前の値（basePairs：組み直し用）
+    if (!restInfo.pairs) restInfo.pairs = {};
+    if (!restInfo.basePairs) restInfo.basePairs = {};
 
     const levelLabels = { 1:"初心者", 2:"初級", 3:"初中級", 4:"中級", 5:"中上級", 6:"上級" };
     const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -5290,7 +5293,7 @@ document.addEventListener("DOMContentLoaded", function () {
             matchLogs = [];
             activeMatches = [];
             activeResting = [];
-            restInfo = { streak: {}, base: {} };
+            restInfo = { streak: {}, base: {}, pairs: {}, basePairs: {} };
             document.getElementById('current-matches').innerHTML = '<p class="empty"><span class="big">🎾</span>「次の試合を組む」を押してください</p>';
             saveData();
             toast('✨ リセットが完了しました');
@@ -5352,6 +5355,61 @@ document.addEventListener("DOMContentLoaded", function () {
         });
     }
 
+    /* ===== 休む人の選び方 =====
+       順番（休みが続いている人→試合数が少ない人）で「出る・休む」の境目にいる人たち（同じ条件で並んでいる人）の中から、
+       これまで一緒に休んだ回数が少ない組み合わせになるように休む人を選ぶ。
+       休みの公平さ（試合数の差）と「連続で休まない」は今までどおり。 */
+    function restPairKey(a, b) { return [a.id, b.id].sort().join('_'); }
+    function restGroupCost(group) {
+        let cost = 0;
+        for (let i = 0; i < group.length; i++) {
+            for (let j = i + 1; j < group.length; j++) {
+                const c = restInfo.pairs[restPairKey(group[i], group[j])] || 0;
+                cost += c * c;   // 何度もかぶっている組み合わせほど強く避ける
+            }
+        }
+        return cost;
+    }
+    function pickRestIds(sorted, need, streakOf) {
+        const restCount = sorted.length - need;
+        const ids = {};
+        if (restCount <= 0) return ids;
+        const keyOf = function(p) { return streakOf(p) + ':' + p.matches; };
+        const borderKey = keyOf(sorted[need]);
+        const tier = sorted.filter(function(p) { return keyOf(p) === borderKey; });
+        const tierEnd = sorted.indexOf(tier[0]) + tier.length;
+        const mustRest = sorted.slice(tierEnd);          // 境目より後ろ（試合数が多い）人は休み確定
+        const pick = restCount - mustRest.length;       // 境目の人たちの中から休む人数
+        const pool = tier.slice().sort(function() { return Math.random() - 0.5; });
+
+        let best = null, bestCost = Infinity;
+        const consider = function(idx) {
+            const chosen = {}; idx.forEach(function(i) { chosen[i] = true; });
+            const rest = [], stay = [];
+            pool.forEach(function(p, i) { (chosen[i] ? rest : stay).push(p); });
+            let cost = restGroupCost(mustRest.concat(rest));
+            // 境目に残った人たちは次に一緒に休みやすいので、その組み合わせも見ておく
+            if (stay.length <= restCount) cost += restGroupCost(stay);
+            if (cost < bestCost) { bestCost = cost; best = rest; }
+        };
+        let total = 1;
+        for (let i = 0; i < pick; i++) total = total * (pool.length - i) / (i + 1);
+        if (total <= 3000) {
+            const idx = [];
+            (function walk(start) {
+                if (idx.length === pick) { consider(idx.slice()); return; }
+                for (let i = start; i < pool.length; i++) { idx.push(i); walk(i + 1); idx.pop(); }
+            })(0);
+        } else {
+            for (let t = 0; t < 3000; t++) {
+                const order = pool.map(function(_, i) { return i; }).sort(function() { return Math.random() - 0.5; });
+                consider(order.slice(0, pick));
+            }
+        }
+        mustRest.concat(best).forEach(function(p) { ids[p.id] = true; });
+        return ids;
+    }
+
     document.getElementById('btn-generate').addEventListener('click', function() {
         const btn = this;
         const courts = parseInt(document.getElementById('court-count').value) || 1;
@@ -5369,8 +5427,13 @@ document.addEventListener("DOMContentLoaded", function () {
 
         // まだ1試合も結果が入っていない状態で押した＝「組み直し」。その回の休みは数えずにやり直す
         const isReroll = activeMatches.length > 0 && activeMatches.every(function(m) { return !m.finished; });
-        if (isReroll) restInfo.streak = Object.assign({}, restInfo.base);
-        else restInfo.base = Object.assign({}, restInfo.streak);
+        if (isReroll) {
+            restInfo.streak = Object.assign({}, restInfo.base);
+            restInfo.pairs = Object.assign({}, restInfo.basePairs);
+        } else {
+            restInfo.base = Object.assign({}, restInfo.streak);
+            restInfo.basePairs = Object.assign({}, restInfo.pairs);
+        }
         const streakOf = function(p) { return restInfo.streak[p.id] || 0; };
 
         // 出る人の決め方：①休みが続いている人を最優先 → ②試合数が少ない人 → ③同じならランダム
@@ -5378,12 +5441,20 @@ document.addEventListener("DOMContentLoaded", function () {
             return (streakOf(b) - streakOf(a)) || (a.matches - b.matches);
         });
         const need = Math.min(courts * 4, Math.floor(activePlayers.length / 4) * 4);
-        const selected = sorted.slice(0, need);
-        activeResting = sorted.slice(need);
+        const restIds = pickRestIds(sorted, need, streakOf);
+        const selected = sorted.filter(function(p) { return !restIds[p.id]; });
+        activeResting = sorted.filter(function(p) { return restIds[p.id]; });
 
         const nextStreak = {};
         activeResting.forEach(function(p) { nextStreak[p.id] = streakOf(p) + 1; });
         restInfo.streak = nextStreak;   // 出る人は0に戻る
+        // 一緒に休んだ組み合わせを記録（次から同じ人と休みがかぶりにくくする）
+        for (let i = 0; i < activeResting.length; i++) {
+            for (let j = i + 1; j < activeResting.length; j++) {
+                const k = restPairKey(activeResting[i], activeResting[j]);
+                restInfo.pairs[k] = (restInfo.pairs[k] || 0) + 1;
+            }
+        }
 
         let bestMatches = [], bestScore = Infinity;
 
